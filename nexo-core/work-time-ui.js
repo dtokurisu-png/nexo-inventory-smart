@@ -1,7 +1,7 @@
 /* Nexo Group / Horas - map picker v3, manual opt-in geo naming via Photon demo */
 (function(){
 'use strict';
-const APP_VERSION="20261205-workplace-picker-1";
+const APP_VERSION="20261205-all-workplaces-1";
 const ROOT_ID='nxo-work-time-app';
 if(!decodeURIComponent(location.pathname).replace(/\/+$/,'').endsWith('/blank-2'))return;
 if(window.__nexoWorkTimeApp&&window.__nexoWorkTimeVersion===APP_VERSION&&document.getElementById(ROOT_ID))return;
@@ -1116,7 +1116,7 @@ function renderWeekClose(now=Date.now()){
 function validDate(v){const n=new Date(v).getTime();if(!Number.isFinite(n))throw Error('Fecha u hora inválida');return n}
 function duration(s){let pause=s.breaks.reduce((n,b)=>n+(b.endAt-b.startAt),0);if(s.breakStartedAt!==null)pause+=Math.max(0,(s.closedAt??Date.now())-s.breakStartedAt);return Math.max(0,(s.closedAt??Date.now())-s.startedAt-pause)}
 function profileSnapshot(p){return {profileId:p.id,profileName:p.name,place:p.place,rateCents:p.rateCents,taxBasisPoints:p.taxBasisPoints,overtimeAfterMilliseconds:p.overtimeAfterMilliseconds,overtimeMultiplierBasisPoints:p.overtimeMultiplierBasisPoints,weekStartDay:p.weekStartDay,timeZone:p.timeZone}}
-function selectedShifts(){return state.shifts.filter(s=>s.profileId===selectedProfile&&localDate(s.startedAt)===selectedDay).sort((a,b)=>a.startedAt-b.startedAt)}
+function selectedShifts(){return state.shifts.filter(s=>localDate(s.startedAt)===selectedDay).sort((a,b)=>a.startedAt-b.startedAt||String(a.id).localeCompare(String(b.id)))}
 function renderHomeEarnings(projection,now=Date.now()){
  // Allocate each projected paid interval to calendar days. This preserves the
  // payroll engine's overtime/tax result and correctly handles overnight shifts.
@@ -1240,32 +1240,24 @@ function workInitials(p){
 function calculateWorkWeekPeriods(snapshot,profileId='all',offset=0,now=Date.now()){
  const selected=snapshot.profiles.find(x=>x.id===profileId)||null;
  const includeAll=!selected;
- // A multi-workplace report is a coordinated cycle, not a Monday–Sunday
- // calendar week. Its reference is the latest starting weekday in a
- // Monday-based week (e.g. Saturday before the following Monday).
- // Each workplace keeps its own seven-day payroll period. The combined
- // dates are the union, but only shifts inside THEIR workplace period count.
- const weekDay=p=>Number.isInteger(p?.weekStartDay)&&p.weekStartDay>=0&&p.weekStartDay<=6?p.weekStartDay:1;
- const orderFromMonday=d=>(d+6)%7;
- const lead=snapshot.profiles.reduce((best,p)=>!best||
-  orderFromMonday(weekDay(p))>orderFromMonday(weekDay(best))?p:best,null);
- const leadDay=weekDay(lead||selected);
- const base=new Date(now);
- base.setHours(12,0,0,0);
- base.setDate(base.getDate()-(base.getDay()-leadDay+7)%7+7*offset);
+ // Anchor every workplace to the week that actually contains the reference
+ // date, then apply the same navigation offset to each independent cycle.
+ // Never move another workplace into a future week to align closing days.
+ const base=new Date(now);base.setHours(12,0,0,0);
  const periods=new Map();
  for(const p of snapshot.profiles){
-  const start=new Date(base);
-  start.setDate(base.getDate()+(weekDay(p)-leadDay+7)%7);
+  const day=weekStartDayOf(p),start=new Date(base);
+  start.setDate(base.getDate()-(base.getDay()-day+7)%7+7*offset);
   const end=new Date(start);end.setDate(start.getDate()+6);
   periods.set(p.id,{start,end,startKey:localDate(start),endKey:localDate(end)})
  }
  const relevant=selected?[selected]:snapshot.profiles;
  const ranges=relevant.map(p=>periods.get(p.id));
- const start=ranges.length?new Date(Math.min(...ranges.map(p=>p.start.getTime()))):new Date(base);
- const end=ranges.length?new Date(Math.max(...ranges.map(p=>p.end.getTime()))):new Date(base);
+ const fallback=new Date(base);fallback.setDate(base.getDate()-(base.getDay()+6)%7+7*offset);
+ const start=ranges.length?new Date(Math.min(...ranges.map(p=>p.start.getTime()))):fallback;
+ const end=ranges.length?new Date(Math.max(...ranges.map(p=>p.end.getTime()))):new Date(fallback);
  if(!ranges.length)end.setDate(start.getDate()+6);
- return {selected,includeAll,start,end,periods,leadDay};
+ return {selected,includeAll,start,end,periods};
 }
 function buildWeekReport(snapshot,profileId='all',offset=0,now=Date.now()){
  const {selected,includeAll,start,end,periods}=calculateWorkWeekPeriods(snapshot,profileId,offset,now);
@@ -1472,8 +1464,7 @@ function renderCharts(){
  const selection=$('chart-selection');selection.textContent='';selection.hidden=true;
  const today=new Date();
  const isFuture=chartMode==='day'?localDate(chartAnchor)>=localDate(today):
-  chartMode==='week'?localDate(calculateWorkWeekPeriods(state,'all',0,chartAnchor.getTime()).start)>=
-   localDate(calculateWorkWeekPeriods(state,'all',0,today.getTime()).start):
+  chartMode==='week'?localDate(chartAnchor)>=localDate(today):
   chartMode==='month'?chartAnchor.getFullYear()*12+chartAnchor.getMonth()>=today.getFullYear()*12+today.getMonth():
   chartAnchor.getFullYear()>=today.getFullYear();
  $('chart-next').disabled=isFuture;
@@ -1841,6 +1832,8 @@ function renderWeek(){
   const div=document.createElement('div');div.className='report-rate-line';
   const label=document.createElement('span');
   label.textContent='Tarifa '+money(p.rateCents)+'/h · '+p.place;
+  const period=report.periods.get(p.id);
+  if(period)label.textContent+=' · '+compactDate(period.start)+' – '+compactDate(period.end);
   div.append(label);
   const subtotal=report.byProfile.get(p.id);
   if(p.taxBasisPoints>0){
@@ -2656,12 +2649,11 @@ function renderCalendar(){
  for(let k=0;k<offset;k++){
   const e=document.createElement('span');e.className='day outside';box.append(e)
  }
- const chosen=profile();
  for(let n=1;n<=days;n++){
   const date=month+'-'+String(n).padStart(2,'0'),weekday=new Date(year,mo-1,n,12).getDay();
   const starts=state.profiles.filter(p=>weekStartDayOf(p)===weekday);
   const ends=state.profiles.filter(p=>(weekStartDayOf(p)+6)%7===weekday);
-  const records=state.shifts.filter(s=>s.profileId===selectedProfile&&localDate(s.startedAt)===date);
+  const records=state.shifts.filter(s=>localDate(s.startedAt)===date);
   const b=document.createElement('button');
   b.className='day'+(date===selectedDay?' selected':'');b.type='button';
   if(starts.length)b.style.background=pastelBlend(starts.map(tagChoice),.25);
@@ -2671,22 +2663,22 @@ function renderCalendar(){
    dot.style.background=pastelDot(ends.map(tagChoice));
    b.append(dot)
   }
-  const offForSelected=chosen&&isOffDay(chosen.id,date);
-  if(offForSelected){
-   const small=document.createElement('small');small.className='calendar-off-label';small.textContent='OFF';b.append(small)
-  }else if(records.length){
+  if(records.length){
    const small=document.createElement('small');small.className='calendar-work-hours';
    small.textContent=hours(records.reduce((v,s)=>v+duration(s),0));b.append(small)
-  }else{
-   const otherOff=state.profiles.filter(p=>isOffDay(p.id,date));
-   if(otherOff.length){
-    const small=document.createElement('small');small.className='calendar-off-label';
-    small.textContent=otherOff.length===1?workTagDisplay(otherOff[0])+' OFF':'OFF';small.title=otherOff.map(p=>p.place).join(' · ');b.append(small)
-   }
+  }
+  const offProfiles=state.profiles.filter(p=>isOffDay(p.id,date));
+  if(offProfiles.length){
+   const small=document.createElement('small');small.className='calendar-off-label';
+   small.textContent=state.profiles.length===1||offProfiles.length>1?'OFF':workTagDisplay(offProfiles[0])+' OFF';
+   small.title=offProfiles.map(p=>p.place).join(' · ');b.append(small)
   }
   const note=starts.map(p=>'Inicio de semana: '+p.place)
-   .concat(ends.map(p=>'Fin de semana: '+p.place));
-  if(offForSelected)note.push('Libre: '+chosen.place);
+   .concat(ends.map(p=>'Fin de semana: '+p.place),offProfiles.map(p=>'Libre: '+p.place));
+  for(const p of state.profiles){
+   const shifts=records.filter(s=>s.profileId===p.id);
+   if(shifts.length)note.push(p.place+': '+hours(shifts.reduce((v,s)=>v+duration(s),0)))
+  }
   b.title=note.join(' · ');
   b.setAttribute('aria-label',new Date(year,mo-1,n,12).toLocaleDateString(wtLocale(),{weekday:'long',day:'numeric',month:'long'})+
    (note.length?' · '+note.join(' · '):''));
@@ -2701,6 +2693,7 @@ const box=$('shift-list');box.replaceChildren();const rows=selectedShifts();
 if(!rows.length){const d=document.createElement('div');d.className='empty';d.textContent='No hay jornadas registradas este día.';box.append(d)}
 for(const s of rows){const row=document.createElement('div');row.className='shift';const info=document.createElement('div');
 const strong=document.createElement('strong');strong.textContent=fmt(s.startedAt)+' – '+(s.closedAt===null?'En curso':fmt(s.closedAt));info.append(strong);
+const workplace=document.createElement('small');workplace.textContent=s.place||s.profileName;workplace.setAttribute('data-wt-no-translate','');info.append(workplace);
 const small=document.createElement('small');small.textContent=hours(duration(s))+' · Neto estimado '+money(sums.get(s.id)?.netCents??0);info.append(small);row.append(info);
 const actions=document.createElement('div');actions.className='actions';
 {const edit=document.createElement('button');edit.textContent='Editar';edit.onclick=()=>{if(s.closedAt===null){$('shift-form').hidden=true;openWeekShiftEditor(s.id)}else{closeWeekShiftEditor();editShift(s)}};actions.append(edit)}
